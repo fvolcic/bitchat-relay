@@ -22,6 +22,9 @@ static constexpr size_t MAX_CLIENTS = 8; // Maximum number of BLE clients
 static std::mutex g_clientsMutex; // Mutex to protect access to g_clients
 static std::map<std::string, BLEClient*> g_clients; // map sender ID to BLEClient
 
+// BLE Server globals
+static BLEServer* g_server = nullptr;
+
 static std::mutex g_packetQueueMutex; // Mutex to protect access to g_packetQueue
 static std::queue<BitchatPacket> g_packetQueue;
 
@@ -29,6 +32,8 @@ TaskHandle_t g_packetProcessingTask;
 
 static std::mutex g_scanQueueMutex; // Mutex to protect access to g_scanQueue
 static std::queue<BLEAddress> g_scanQueue; // Queue for scan results
+
+static std::mutex g_globalBluetoothMutex; // Can only advertise or scan at a time.
 
 /*_______________________utils______________________________*/
 static std::array<uint8_t, 96> mock_get_combined_public_key()
@@ -91,9 +96,6 @@ static void packetProcessingTask(void* arg)
                 g_clients.erase(client.first); // Remove from the map
             }
         }
-
-        // release the lock after processing
-        lock.unlock();
     }
 }
 
@@ -114,6 +116,37 @@ static void handleAnnouncement(BitchatPacket& packet) {
 static void handleKeyExchange(BitchatPacket& packet) {
     Serial.printf("Handling key exchange packet from %s\n", std::string(packet.senderID, packet.senderID + sizeof(packet.senderID)).c_str());
     Serial.printf("Key exchange with sender ID: %s\n", std::string(packet.senderID, packet.senderID + sizeof(packet.senderID)).c_str());
+
+    // send a response packet
+    BitchatPacket responsePacket;
+    responsePacket.version = 1;
+    responsePacket.type = BitchatPacketType::KEY_EXCHANGE;
+    responsePacket.ttl = 1;
+    responsePacket.timestamp = g_timestamp;
+    responsePacket.hasRecipient = false;
+    responsePacket.hasSignature = false;
+    responsePacket.isCompressed = false;
+    std::copy(PEER_ID.begin(), PEER_ID.end(), responsePacket.senderID);
+
+    const auto key = mock_get_combined_public_key(); // Mock public key for demo
+    responsePacket.payload.reserve(key.size());
+    responsePacket.payload.insert(responsePacket.payload.end(), key.begin(), key.end());
+
+    addPacketToQueue(responsePacket);
+
+    // announce your name to the network
+    BitchatPacket announcePacket;
+    announcePacket.version = 1;
+    announcePacket.type = BitchatPacketType::ANNOUNCE;
+    announcePacket.ttl = 1;
+    announcePacket.timestamp = g_timestamp;
+    announcePacket.hasRecipient = false;
+    announcePacket.hasSignature = false;
+    announcePacket.isCompressed = false;
+    std::copy(PEER_ID.begin(), PEER_ID.end(), announcePacket.senderID);
+    const std::string name = "bitchat-relay-" + PEER_ID; // Random name for demo
+    announcePacket.payload = std::vector<uint8_t>(name.begin(), name.end());
+    addPacketToQueue(announcePacket);
 }
 
 static void notifyCB(BLERemoteCharacteristic*, uint8_t* data, size_t len, bool)
@@ -155,7 +188,7 @@ static bool connectToPeer(BLEAddress g_targetAddr)
 
     BLEClient *client = BLEDevice::createClient();
     Serial.printf("Connecting to %s ...\n", g_targetAddr.toString().c_str());
-    if (!client->connect(g_targetAddr))
+    if (!client->connect(g_targetAddr))  // Use public address type
     {
         Serial.println("❌ Connection failed");
         return false;
@@ -212,6 +245,24 @@ class AdvertisedDeviceCB : public BLEAdvertisedDeviceCallbacks
     }
 };
 
+/* ________________________ BLE Server Callback ______________________ */
+class ServerCallbacks : public BLEServerCallbacks
+{
+    void onConnect(BLEServer* pServer, esp_ble_gatts_cb_param_t* param) override
+    {
+        Serial.println("Client connected");
+        // log the connection details
+        Serial.printf("Connection ID: %u, Remote Address: %s\n", param->connect.conn_id, BLEAddress(param->connect.remote_bda).toString().c_str());
+    }
+
+    void onDisconnect(BLEServer* pServer, esp_ble_gatts_cb_param_t* param) override
+    {
+        Serial.println("Client disconnected");
+        // Handle disconnection logic here if needed
+    }
+};
+
+
 static void xScanForPeersTask(void* arg)
 {
     BLEScan* pBLEScan = BLEDevice::getScan();
@@ -219,8 +270,12 @@ static void xScanForPeersTask(void* arg)
     pBLEScan->setActiveScan(true);
     
     while (true) {
+        
+        // Ensure only one BLE operation at a time
+        std::unique_lock<std::mutex> global_lock(g_globalBluetoothMutex);
         Serial.println("Starting BLE scan for peers...");
-        pBLEScan->start(1, false); // Scan for 1 second
+
+        pBLEScan->start(5, false); // Scan for 5 seconds
         Serial.println("BLE scan completed.");
         pBLEScan->stop();
 
@@ -237,11 +292,36 @@ static void xScanForPeersTask(void* arg)
             }
         }
 
+        Serial.println("Waiting for 5 seconds before next scan...");
+        // Release the lock before sleeping to allow other BLE operations
+        global_lock.unlock();
         vTaskDelay(5000 / portTICK_PERIOD_MS); // Wait 5 seconds before next scan
     }
 }
 
+static void xAdvertiseBLEServerTask(void *arg)
+{
+    while(true) {
+        std::unique_lock<std::mutex> lock(g_globalBluetoothMutex);
+        BLEAdvertising *pAdvertising = BLEDevice::getAdvertising();
+        pAdvertising->addServiceUUID(SERVICE_UUID);
+        pAdvertising->setScanResponse(false);
+        pAdvertising->setMinPreferred(0x06); // set preferred connection parameters
+        pAdvertising->setMaxPreferred(0x12); // set preferred connection parameters
+        pAdvertising->setMinInterval(0x20); // set minimum advertising interval
+        pAdvertising->setMaxInterval(0x40); // set maximum advertising interval
+        pAdvertising->start();
+        Serial.println("BLE advertising started. Waiting for connections for 5 seconds...");
+        vTaskDelay(10000 / portTICK_PERIOD_MS); // Wait for 10 seconds
+        pAdvertising->stop();
+        Serial.println("BLE advertising stopped. Waiting for 5 seconds before restarting...");
+        lock.unlock(); // Release the lock before sleeping
+        vTaskDelay(5000 / portTICK_PERIOD_MS); // Wait for 5 seconds before restarting advertising
+    }
+}
+
 void setup(){
+    esp_log_level_set("*", ESP_LOG_VERBOSE);
     Serial.begin(115200); // Initialize serial communication
     delay(1000); // Wait for serial to be ready
 
@@ -251,9 +331,14 @@ void setup(){
     BLEDevice::init("bitchat-relay");
     BLEDevice::setPower(ESP_PWR_LVL_P9); // Set maximum power level
 
+    // Create BLE server
+    g_server = BLEDevice::createServer();
+    g_server->setCallbacks(new ServerCallbacks());
+
     // Create packet processing task 
     xTaskCreate(packetProcessingTask, "PacketProcessing", 4096, NULL, 1, &g_packetProcessingTask);
     xTaskCreate(xScanForPeersTask, "ScanForPeers", 4096, NULL, 1, NULL);
+    xTaskCreate(xAdvertiseBLEServerTask, "AdvertiseBLEServer", 4096, NULL, 1, NULL);
 }
 
 void loop(){
